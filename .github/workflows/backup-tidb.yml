@@ -1,0 +1,89 @@
+name: Backup TiDB Cloud to Drive
+
+on:
+  schedule:
+    - cron: "0 18 * * *" # 01:00 WIB (UTC+7)
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install MySQL client
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y default-mysql-client jq
+
+      - name: Dump & compress TiDB database
+        id: dump
+        env:
+          TIDB_HOST: ${{ secrets.TIDB_HOST }}
+          TIDB_PORT: ${{ secrets.TIDB_PORT }}
+          TIDB_USER: ${{ secrets.TIDB_USER }}
+          TIDB_PASSWORD: ${{ secrets.TIDB_PASSWORD }}
+          TIDB_DB: ${{ secrets.TIDB_DB }}
+        run: |
+          set -euo pipefail
+          TS=$(TZ=Asia/Jakarta date +"%Y-%m-%d_%H%M")
+          FILE="rekap_jajan_tidb_${TS}.sql.gz"
+
+          MYSQL_PWD="$TIDB_PASSWORD" mysqldump \
+            -h "$TIDB_HOST" \
+            -P "${TIDB_PORT:-4000}" \
+            -u "$TIDB_USER" \
+            --ssl-mode=REQUIRED \
+            --skip-lock-tables \
+            --routines \
+            --triggers \
+            --set-gtid-purged=OFF \
+            "$TIDB_DB" | gzip > "$FILE"
+
+          test -s "$FILE"
+          SIZE=$(stat -c%s "$FILE")
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          base64 -w 0 "$FILE" > dump.b64
+
+      - name: Upload to Google Drive via Apps Script
+        id: upload
+        env:
+          WEBHOOK_URL: ${{ secrets.GDRIVE_WEBHOOK_URL }}
+          WEBHOOK_TOKEN: ${{ secrets.GDRIVE_WEBHOOK_TOKEN }}
+          FILE_NAME: ${{ steps.dump.outputs.file }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg token "$WEBHOOK_TOKEN" \
+            --arg filename "$FILE_NAME" \
+            --rawfile content_base64 dump.b64 \
+            '{token: $token, filename: $filename, content_base64: $content_base64}' > payload.json
+
+          RESP=$(curl -fsSL -L -X POST -H "Content-Type: application/json" --data-binary @payload.json "$WEBHOOK_URL")
+          echo "$RESP"
+          OK=$(echo "$RESP" | jq -r '.ok // false')
+          test "$OK" = "true"
+          FOLDER=$(echo "$RESP" | jq -r '.folderPath // ""')
+          echo "folder=$FOLDER" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Telegram (success)
+        if: success()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          MSG: "✅ Backup TiDB sukses: ${{ steps.dump.outputs.file }} (${{ steps.dump.outputs.size }} bytes) -> ${{ steps.upload.outputs.folder }}"
+        run: |
+          curl -fsS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TG_CHAT_ID}" \
+            --data-urlencode "text=${MSG}" > /dev/null
+
+      - name: Notify Telegram (failure)
+        if: failure()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          MSG: "❌ Backup TiDB GAGAL pada run #${{ github.run_number }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+        run: |
+          curl -fsS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TG_CHAT_ID}" \
+            --data-urlencode "text=${MSG}" > /dev/null
