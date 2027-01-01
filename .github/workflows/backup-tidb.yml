@@ -1,4 +1,4 @@
-name: Backup TiDB Cloud to Drive
+name: Backup TiDB Cloud to Google Drive (OAuth)
 
 on:
   schedule:
@@ -10,10 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Install MySQL client
+      - name: Install dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y default-mysql-client jq
+          sudo apt-get install -y default-mysql-client jq curl
 
       - name: Dump & compress TiDB database
         id: dump
@@ -43,48 +43,105 @@ jobs:
           SIZE=$(stat -c%s "$FILE")
           echo "file=$FILE" >> "$GITHUB_OUTPUT"
           echo "size=$SIZE" >> "$GITHUB_OUTPUT"
-          base64 -w 0 "$FILE" > dump.b64
 
-      - name: Upload to Google Drive via Apps Script
+      - name: Upload to Google Drive via OAuth Refresh Token
         id: upload
         env:
-          WEBHOOK_URL: ${{ secrets.GDRIVE_WEBHOOK_URL }}
-          WEBHOOK_TOKEN: ${{ secrets.GDRIVE_WEBHOOK_TOKEN }}
+          CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          ROOT_FOLDER_ID: ${{ secrets.GDRIVE_ROOT_FOLDER_ID }}
           FILE_NAME: ${{ steps.dump.outputs.file }}
         run: |
           set -euo pipefail
-          URL=$(printf '%s' "$WEBHOOK_URL" | tr -d '[:space:]')
-          case "$URL" in
-            https://script.google.com/macros/s/*/exec) ;;
-            *) echo "URL webhook tidak valid: $URL"; exit 1 ;;
-          esac
 
-          jq -n \
-            --arg token "$WEBHOOK_TOKEN" \
-            --arg filename "$FILE_NAME" \
-            --rawfile content_base64 dump.b64 \
-            '{token: $token, filename: $filename, content_base64: $content_base64}' > payload.json
+          # 1. Tukar refresh token menjadi access token
+          TOKEN_RESP=$(curl -fsS -X POST "https://oauth2.googleapis.com/token" \
+            -d "client_id=${CLIENT_ID}" \
+            -d "client_secret=${CLIENT_SECRET}" \
+            -d "refresh_token=${REFRESH_TOKEN}" \
+            -d "grant_type=refresh_token")
 
-          HTTP_CODE=$(curl -sS -L \
-            -o resp.json -w "%{http_code}" \
-            -X POST -H "Content-Type: application/json" \
-            --data-binary @payload.json "$URL")
+          ACCESS_TOKEN=$(echo "$TOKEN_RESP" | jq -r '.access_token // empty')
+          test -n "$ACCESS_TOKEN"
 
-          echo "HTTP_CODE=$HTTP_CODE"
-          head -c 500 resp.json; echo ""
-          test "$HTTP_CODE" -eq 200
+          # Cari atau buat folder di Drive
+          ensure_folder() {
+            local name="$1"
+            local parent_id="$2"
+            local query="mimeType='application/vnd.google-apps.folder' and name='${name}' and trashed=false"
+            if [ -n "$parent_id" ]; then
+              query="${query} and '${parent_id}' in parents"
+            fi
 
-          OK=$(jq -r '.ok // false' resp.json)
-          test "$OK" = "true"
-          FOLDER=$(jq -r '.folderPath // ""' resp.json)
-          echo "folder=$FOLDER" >> "$GITHUB_OUTPUT"
+            local existing_id
+            existing_id=$(curl -fsS -G \
+              -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+              --data-urlencode "q=${query}" \
+              --data-urlencode "fields=files(id,name)" \
+              "https://www.googleapis.com/drive/v3/files" | jq -r '.files[0].id // empty')
+
+            if [ -n "$existing_id" ]; then
+              echo "$existing_id"
+              return
+            fi
+
+            local meta
+            if [ -n "$parent_id" ]; then
+              meta=$(jq -n --arg name "$name" --arg parent "$parent_id" \
+                '{name: $name, mimeType: "application/vnd.google-apps.folder", parents: [$parent]}')
+            else
+              meta=$(jq -n --arg name "$name" \
+                '{name: $name, mimeType: "application/vnd.google-apps.folder"}')
+            fi
+
+            curl -fsS -X POST \
+              -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "$meta" \
+              "https://www.googleapis.com/drive/v3/files?fields=id" | jq -r '.id'
+          }
+
+          # 2. Pastikan struktur folder YYYY/MM
+          YEAR=$(TZ=Asia/Jakarta date +"%Y")
+          MONTH=$(TZ=Asia/Jakarta date +"%m")
+
+          PARENT_ID="${ROOT_FOLDER_ID:-}"
+          YEAR_ID=$(ensure_folder "$YEAR" "$PARENT_ID")
+          MONTH_ID=$(ensure_folder "$MONTH" "$YEAR_ID")
+
+          # 3. Upload multipart (.sql.gz)
+          BOUNDARY="backup_boundary_$(date +%s)"
+          METADATA=$(jq -n --arg name "$FILE_NAME" --arg parent "$MONTH_ID" \
+            '{name: $name, parents: [$parent]}')
+
+          {
+            printf -- "--%s\r\n" "$BOUNDARY"
+            printf "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+            printf "%s\r\n" "$METADATA"
+            printf -- "--%s\r\n" "$BOUNDARY"
+            printf "Content-Type: application/gzip\r\n\r\n"
+            cat "$FILE_NAME"
+            printf "\r\n--%s--\r\n" "$BOUNDARY"
+          } > upload_body.bin
+
+          UPLOAD_RESP=$(curl -fsS -X POST \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            -H "Content-Type: multipart/related; boundary=${BOUNDARY}" \
+            --data-binary @upload_body.bin \
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink")
+
+          FILE_LINK=$(echo "$UPLOAD_RESP" | jq -r '.webViewLink // ""')
+          echo "folder=${YEAR}/${MONTH}" >> "$GITHUB_OUTPUT"
+          echo "link=${FILE_LINK}" >> "$GITHUB_OUTPUT"
+          echo "$UPLOAD_RESP" | jq '{id, name, webViewLink}'
 
       - name: Notify Telegram (success)
         if: success()
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          MSG: "✅ Backup TiDB sukses: ${{ steps.dump.outputs.file }} (${{ steps.dump.outputs.size }} bytes) -> ${{ steps.upload.outputs.folder }}"
+          MSG: "✅ Backup TiDB sukses: ${{ steps.dump.outputs.file }} (${{ steps.dump.outputs.size }} bytes) -> Drive ${{ steps.upload.outputs.folder }}"
         run: |
           curl -fsS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
             -d "chat_id=${TG_CHAT_ID}" \
