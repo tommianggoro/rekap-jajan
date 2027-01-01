@@ -1,0 +1,18 @@
+# .github/workflows/keepalive.yml
+name: Keepalive Workflow
+
+on:
+  schedule:
+    - cron: "0 0 1 * *" # Jalan tiap tanggal 1 setiap bulan
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: gautamkrishnar/keepalive-workflow@v2
+        with:
+          time_elapsed: 45 # Commit otomatis jika sudah 45 hari tidak ada commit
