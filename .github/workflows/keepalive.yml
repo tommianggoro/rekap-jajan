@@ -1,9 +1,8 @@
-# .github/workflows/keepalive.yml
 name: Keepalive Workflow
 
 on:
   schedule:
-    - cron: "0 0 1 * *" # Jalan tiap tanggal 1 setiap bulan
+    - cron: "0 0 1 * *" # Jalan tiap tanggal 1 jam 00:00 UTC (07:00 WIB)
   workflow_dispatch:
 
 permissions:
@@ -12,7 +11,21 @@ permissions:
 jobs:
   keepalive:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: gautamkrishnar/keepalive-workflow@v2
-        with:
-          time_elapsed: 45 # Commit otomatis jika sudah 45 hari tidak ada commit
+      - name: Empty commit to keep workflows active
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          BRANCH="${GITHUB_REF_NAME}"
+
+          git clone --depth=1 --branch "$BRANCH" "$REPO_URL" repo
+          cd repo
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git commit --allow-empty -m "chore: keep workflow active ($(date -u +'%Y-%m-%d'))"
+          git push origin "$BRANCH"
