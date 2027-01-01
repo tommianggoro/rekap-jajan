@@ -53,17 +53,40 @@ jobs:
           FILE_NAME: ${{ steps.dump.outputs.file }}
         run: |
           set -euo pipefail
+          URL=$(printf '%s' "$WEBHOOK_URL" | tr -d '[:space:]')
+          case "$URL" in
+            https://script.google.com/macros/s/*/exec) ;;
+            *) echo "URL webhook tidak valid: $URL"; exit 1 ;;
+          esac
+
+          echo "URL_LEN=${#URL} PAYLOAD_BYTES=$(stat -c%s dump.b64)"
+
           jq -n \
             --arg token "$WEBHOOK_TOKEN" \
             --arg filename "$FILE_NAME" \
             --rawfile content_base64 dump.b64 \
             '{token: $token, filename: $filename, content_base64: $content_base64}' > payload.json
 
-          RESP=$(curl -fsSL -L -X POST -H "Content-Type: application/json" --data-binary @payload.json "$WEBHOOK_URL")
-          echo "$RESP"
-          OK=$(echo "$RESP" | jq -r '.ok // false')
+          curl -sS -D headers.txt -o resp.json \
+            -X POST -H "Content-Type: application/json" \
+            --data-binary @payload.json "$URL"
+
+          STATUS_LINE=$(head -n 1 headers.txt | tr -d '\r')
+          echo "FIRST_STATUS=$STATUS_LINE"
+
+          if grep -qiE '^HTTP/.* 30[1278]' headers.txt; then
+            LOC=$(grep -i '^location:' headers.txt | tail -n 1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r')
+            echo "REDIRECT_TO=$LOC"
+            curl -sS -D headers2.txt -o resp.json \
+              -X POST -H "Content-Type: application/json" \
+              --data-binary @payload.json "$LOC"
+            echo "SECOND_STATUS=$(head -n 1 headers2.txt | tr -d '\r')"
+          fi
+
+          cat resp.json; echo ""
+          OK=$(jq -r '.ok // false' resp.json 2>/dev/null || echo "false")
           test "$OK" = "true"
-          FOLDER=$(echo "$RESP" | jq -r '.folderPath // ""')
+          FOLDER=$(jq -r '.folderPath // ""' resp.json)
           echo "folder=$FOLDER" >> "$GITHUB_OUTPUT"
 
       - name: Notify Telegram (success)
